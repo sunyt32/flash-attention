@@ -654,6 +654,7 @@ def _flash_attn_fwd(
     gather_bwd_recompute_p: bool = False,
     *,
     config: FwdConfig | MlaFwdConfig | None = None,
+    forgetting: bool = False,
 ) -> Tuple[
     torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
 ]:
@@ -1262,6 +1263,7 @@ def _flash_attn_fwd(
         replace(fwd_codegen_config(config), use_dynamic_varlen=False)
         if isinstance(config, FwdConfig)
         else fwd_codegen_config(config),
+        forgetting,
         dtype,
         head_dim,
         head_dim_v,
@@ -1442,6 +1444,7 @@ def _flash_attn_fwd(
                 q_subtile_factor=q_subtile_factor,
                 paged_kv_non_tma=page_size not in [None, config.tile_n],
                 registers=config.registers,
+                forgetting=forgetting,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:
@@ -2138,6 +2141,7 @@ def _flash_attn_bwd(
     learnable_sink: Optional[torch.Tensor] = None,
     *,
     config: BwdConfig | None = None,
+    forgetting: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
     """Attention backward. ``config`` replaces the selected BwdConfig and is validated.
 
@@ -2236,6 +2240,9 @@ def _flash_attn_bwd(
     )
     if config is None:
         config = select_bwd_config(inputs)
+        if forgetting and head_dim == 128 and head_dim_v == 128:
+            # Reserve registers for the persistent gate vectors/gradients.
+            config = replace(config, tile_m=48, dQ_swapAB=True)
     else:
         validate_bwd_config(config, inputs)
     tile_m, tile_n = config.tile_m, config.tile_n
@@ -2555,6 +2562,7 @@ def _flash_attn_bwd(
     # Everything that selects codegen comes from the config or the problem facts below.
     compile_key = (
         arch,
+        forgetting,
         dtype,
         head_dim,
         head_dim_v,
@@ -2684,6 +2692,7 @@ def _flash_attn_bwd(
                 score_mod_bwd=score_mod_bwd,
                 mask_mod=mask_mod,
                 has_aux_tensors=aux_tensors is not None,
+                forgetting=forgetting,
                 q_subtile_factor=q_subtile_factor,
                 dQ_single_wg=config.dQ_single_wg,
                 spt=config.spt,

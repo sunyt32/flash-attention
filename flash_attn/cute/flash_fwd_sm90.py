@@ -58,6 +58,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         intra_wg_overlap: bool = True,
         mma_pv_is_rs: bool = True,
         paged_kv_non_tma: bool = False,
+        forgetting: bool = False,
         registers: Sm90Registers,
         **kwargs,
     ):
@@ -67,6 +68,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         self.mma_pv_is_rs = mma_pv_is_rs
         self.buffer_align_bytes = 1024
         self.use_tma_KV = not paged_kv_non_tma
+        self.forgetting = forgetting
         assert self.use_tma_KV or not (self.check_hdim_oob or self.check_hdim_v_oob), (
             "Paged KV does not support irregular head dim"
         )
@@ -376,7 +378,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(
-            softmax_scale, self.score_mod
+            softmax_scale, True if self.forgetting else self.score_mod
         )
         window_size_left = Int32(window_size_left) if window_size_left is not None else None
         window_size_right = Int32(window_size_right) if window_size_right is not None else None
@@ -1167,7 +1169,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 fastdiv_mods=fastdiv_mods,
             )
             score_mod_fn = None
-            if const_expr(self.score_mod is not None):
+            load_forgetting_k_fn = None
+            if const_expr(self.forgetting):
+                load_forgetting_k_fn = partial(
+                    self.load_forgetting_k, thr_mma_qk, head_idx, aux_data.tensors[0]
+                )
+            if const_expr(self.score_mod is not None or self.forgetting):
                 score_mod_fn = partial(
                     self.apply_score_mod,
                     thr_mma_qk,
@@ -1179,7 +1186,11 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     fastdiv_mods=fastdiv_mods,
                 )
             mma_one_n_block = partial(
-                mma_one_n_block_all, seqlen=seqlen, softmax=softmax, score_mod_fn=score_mod_fn
+                mma_one_n_block_all, seqlen=seqlen, softmax=softmax, score_mod_fn=score_mod_fn,
+                load_forgetting_k_fn=load_forgetting_k_fn,
+            )
+            process_first_half_block_cur = partial(
+                process_first_half_block, load_forgetting_k_fn=load_forgetting_k_fn
             )
             n_block_min, n_block_max = block_info.get_n_block_min_max(seqlen, m_block)
             pipeline_q.consumer_wait_w_index_phase(0, q_consumer_phase)
@@ -1199,7 +1210,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 # ==========================================
                 # First iteration with seqlen masking
                 if const_expr(self.intra_wg_overlap):
-                    kv_consumer_state = process_first_half_block(
+                    kv_consumer_state = process_first_half_block_cur(
                         n_block=n_block_max - 1,
                         seqlen=seqlen,
                         kv_consumer_state=kv_consumer_state,
@@ -1291,7 +1302,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                     kv_consumer_state,
                     mma_pv_fn,
                     mma_one_n_block,
-                    process_first_half_block,
+                    process_first_half_block_cur,
                     process_last_half_block,
                     mask_fn,
                     score_mod_fn,
@@ -1370,16 +1381,21 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mask_fn: Callable = None,
         score_mod_fn: Optional[Callable] = None,
         is_first_block: bool = False,
+        load_forgetting_k_fn: Optional[Callable] = None,
     ):
         """Processes the first half block when using intra-warpgroup-overlap"""
 
         pipeline_k.consumer_wait(kv_consumer_state, pipeline_k.consumer_try_wait(kv_consumer_state))
-        acc_S = mma_qk_fn(B_idx=kv_consumer_state.index, wg_wait=0)
+        acc_S = mma_qk_fn(B_idx=kv_consumer_state.index, wg_wait=-1 if self.forgetting else 0)
+        forgetting_k = None
+        if const_expr(self.forgetting):
+            forgetting_k = load_forgetting_k_fn(n_block=n_block, seqlen=seqlen)
+            warpgroup.wait_group(0)
         pipeline_k.consumer_release(kv_consumer_state)
 
         # Apply score modification if present
         if const_expr(score_mod_fn is not None):
-            score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+            score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen, forgetting_k=forgetting_k)
 
         # Apply mask; mask_seqlen always True for first block
         # Caveat: if full block further right than mask block, seqlen masking is redundant;
@@ -1452,17 +1468,21 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mask_fn: Optional[Callable] = None,
         is_first_n_block: cutlass.Constexpr = False,
         check_inf: cutlass.Constexpr = True,
+        load_forgetting_k_fn: Optional[Callable] = None,
     ):
         pipeline_k.consumer_wait(smem_pipe_read, pipeline_k.consumer_try_wait(smem_pipe_read))
         # S = Q @ K.T
         acc_S = mma_qk_fn(B_idx=smem_pipe_read.index, wg_wait=-1)
+        forgetting_k = None
+        if const_expr(self.forgetting):
+            forgetting_k = load_forgetting_k_fn(n_block=n_block, seqlen=seqlen)
         self.warp_scheduler_barrier_arrive()
         warpgroup.wait_group(0)
         pipeline_k.consumer_release(smem_pipe_read)
 
         # handle score mods and masking
         if const_expr(score_mod_fn is not None):
-            score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+            score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen, forgetting_k=forgetting_k)
         if const_expr(mask_fn is not None):
             mask_fn(acc_S=acc_S, n_block=n_block)
 
@@ -1513,6 +1533,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         score_mod_fn: Optional[Callable] = None,
         mask_fn: Optional[Callable] = None,
         check_inf: cutlass.Constexpr = True,
+        load_forgetting_k_fn: Optional[Callable] = None,
     ):
         smem_pipe_read_v = smem_pipe_read.clone()
         smem_pipe_read.advance()
@@ -1520,6 +1541,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         self.warp_scheduler_barrier_sync()
         # S = Q @ K.T
         acc_S = mma_qk_fn(B_idx=smem_pipe_read.index, wg_wait=-1)
+        forgetting_k = None
+        if const_expr(self.forgetting):
+            forgetting_k = load_forgetting_k_fn(n_block=n_block, seqlen=seqlen)
         # RescaleOBeforeGemm: rescale O while QK GEMM is in flight, before PV GEMM
         if const_expr(self.rescale_O_before_gemm):
             softmax.rescale_O(acc_O, scores_scale)
@@ -1532,7 +1556,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
 
         # handle score mods and masking
         if const_expr(score_mod_fn is not None):
-            score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen)
+            score_mod_fn(acc_S, n_block=n_block, seqlen=seqlen, forgetting_k=forgetting_k)
         if const_expr(mask_fn is not None):
             mask_fn(acc_S=acc_S, n_block=n_block)
         # if cute.arch.thread_idx()[0] == 128: cute.print_tensor(layout_utils.reshape_acc_to_mn(acc_S))
@@ -1575,6 +1599,17 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 )
 
     @cute.jit
+    def load_forgetting_k(self, thr_mma_qk, head_idx, prefix, n_block, seqlen):
+        coords = layout_utils.reshape_acc_to_mn(
+            thr_mma_qk.partition_C(cute.make_identity_tensor((self.tile_m, self.tile_n)))
+        )
+        ck = cute.make_rmem_tensor(cute.size(coords, mode=[1]), Float32)
+        for c in cutlass.range_constexpr(cute.size(ck)):
+            ki = cutlass.min(n_block * self.tile_n + coords[0, c][1], seqlen.seqlen_k - 1)
+            ck[c] = prefix[head_idx, seqlen.offset_k + ki]
+        return ck
+
+    @cute.jit
     def apply_score_mod(
         self,
         thr_mma_qk,
@@ -1587,11 +1622,21 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         seqlen,
         aux_data: AuxData = AuxData(),
         fastdiv_mods=None,
+        forgetting_k: Optional[cute.Tensor] = None,
     ):
         # Prepare index tensor
         cS = cute.make_identity_tensor((self.tile_m, self.tile_n))
         cS = cute.domain_offset((m_block * self.tile_m, n_block * self.tile_n), cS)
         tScS = thr_mma_qk.partition_C(cS)
+
+        if const_expr(self.forgetting):
+            scores = layout_utils.reshape_acc_to_mn(acc_S)
+            # Cq is a row constant and cancels in softmax. The forgetting
+            # wrapper uses unpacked Q heads, so each column bias is shared.
+            for c in cutlass.range_constexpr(cute.size(scores, mode=[1])):
+                for r in cutlass.range_constexpr(cute.size(scores, mode=[0])):
+                    scores[r, c] = scores[r, c] * softmax_scale - forgetting_k[c]
+            return
 
         apply_score_mod_inner(
             acc_S,

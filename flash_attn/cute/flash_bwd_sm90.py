@@ -74,6 +74,7 @@ class FlashAttentionBackwardSm90:
         score_mod_bwd: cutlass.Constexpr | None = None,
         mask_mod: cutlass.Constexpr | None = None,
         has_aux_tensors: cutlass.Constexpr = False,
+        forgetting: bool = False,
         q_subtile_factor: cutlass.Constexpr[int] = 1,
         dQ_single_wg: bool = False,
         *,
@@ -136,6 +137,7 @@ class FlashAttentionBackwardSm90:
         self.score_mod_bwd = score_mod_bwd
         self.mask_mod = mask_mod
         self.has_aux_tensors = has_aux_tensors
+        self.forgetting = forgetting
         self.q_subtile_factor = q_subtile_factor
         if cutlass.const_expr(has_aux_tensors):
             self.vec_size: cutlass.Constexpr = 1
@@ -341,6 +343,9 @@ class FlashAttentionBackwardSm90:
             mbar_ptr_dO: cute.struct.MemRange[cutlass.Int64, self.dO_stage * 2]
             sLSE: sLSE_struct
             sdPsum: sdPsum_struct
+            sdGateQ: cute.struct.Align[cute.struct.MemRange[
+                Float32, self.tile_m * (self.num_mma_threads // 32) * self.Q_stage if self.forgetting else 0
+            ], 128]
             sQ: sQ_struct
             sV: sV_struct
             sK: sK_struct
@@ -563,7 +568,7 @@ class FlashAttentionBackwardSm90:
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
 
         LOG2_E = math.log2(math.e)
-        if const_expr(self.score_mod is None):
+        if const_expr(self.score_mod is None and not self.forgetting):
             softmax_scale_log2 = softmax_scale * LOG2_E
         else:
             softmax_scale_log2 = LOG2_E
@@ -747,6 +752,11 @@ class FlashAttentionBackwardSm90:
             )
         )
         sdQaccum = storage.sdQaccum.get_tensor(sdQaccum_layout)
+        sdGateQ = None
+        if const_expr(self.forgetting):
+            sdGateQ = storage.sdGateQ.get_tensor(
+                cute.make_layout((self.tile_m, self.num_mma_threads // 32, self.Q_stage))
+            )
 
         block_info = BlockInfo(
             self.tile_m,
@@ -844,6 +854,7 @@ class FlashAttentionBackwardSm90:
                 sLSE,
                 sdPsum,
                 sdQaccum,
+                sdGateQ,
                 pipeline_Q,
                 pipeline_dO,
                 tidx,
@@ -1129,6 +1140,7 @@ class FlashAttentionBackwardSm90:
         seqlen_info: SeqlenInfoQK,
         aux_data: AuxData = AuxData(),
         fastdiv_mods=(None, None),
+        forgetting_k: Optional[cute.Tensor] = None,
     ):
         # [NOTE] SdP_swapAB: swapAB transposes the tile, so use (n, m) indexing
         cS = cute.make_identity_tensor(
@@ -1141,6 +1153,14 @@ class FlashAttentionBackwardSm90:
             cS,
         )
         tScS = thr_mma_SdP.partition_C(cS)
+
+        if const_expr(self.forgetting):
+            # SM90 backward schedules logical Q heads; its Q axis is not PackGQA.
+            scores = layout_utils.reshape_acc_to_mn(acc_S, transpose=self.SdP_swapAB)
+            for c in cutlass.range_constexpr(cute.size(scores, mode=[1])):
+                for r in cutlass.range_constexpr(cute.size(scores, mode=[0])):
+                    scores[r, c] = scores[r, c] * softmax_scale - forgetting_k[c]
+            return
 
         apply_score_mod_inner(
             acc_S,
@@ -1173,6 +1193,9 @@ class FlashAttentionBackwardSm90:
         seqlen_info: SeqlenInfoQK,
         aux_data: AuxData = AuxData(),
         fastdiv_mods=(None, None),
+        forgetting_dk: Optional[cute.Tensor] = None,
+        sdGateQ: Optional[cute.Tensor] = None,
+        gate_stage: Int32 = 0,
     ):
         cS = cute.make_identity_tensor(
             (self.tile_n, self.tile_m) if self.SdP_swapAB else (self.tile_m, self.tile_n)
@@ -1184,6 +1207,39 @@ class FlashAttentionBackwardSm90:
             cS,
         )
         tScS = thr_mma_SdP.partition_C(cS)
+
+        if const_expr(self.forgetting):
+            # dC_i = sum_j dS_ij - sum_j dS_ji. Reduce the register tile before
+            # issuing atomics, retaining both terms to avoid gate-gradient drift.
+            ds = layout_utils.reshape_acc_to_mn(grad_tensor, transpose=self.SdP_swapAB)
+            coords = layout_utils.reshape_acc_to_mn(tScS, transpose=self.SdP_swapAB)
+            dc = aux_data.tensors[1]
+            q_axis = 1 if const_expr(self.SdP_swapAB) else 0
+            lane = cute.arch.lane_idx()
+            for r in cutlass.range_constexpr(cute.size(ds, mode=[0])):
+                value = Float32(0.0)
+                for c in cutlass.range_constexpr(cute.size(ds, mode=[1])):
+                    value += ds[r, c]
+                # WGMMA M coordinates share lane quads; N coordinates share
+                # lanes with equal lane % 4. Other warps contribute via atomics.
+                if const_expr(self.SdP_swapAB):
+                    for shift in cutlass.range_constexpr(2, 5):
+                        value += cute.arch.shuffle_sync_bfly(value, offset=1 << shift)
+                    leader = lane < 4
+                else:
+                    for shift in cutlass.range_constexpr(2):
+                        value += cute.arch.shuffle_sync_bfly(value, offset=1 << shift)
+                    leader = lane % 4 == 0
+                qi = coords[r, 0][q_axis]
+                if qi < seqlen_info.seqlen_q and leader:
+                    warp = (cute.arch.thread_idx()[0] - 128) // 32
+                    sdGateQ[qi - m_block * self.tile_m, warp, gate_stage] = value
+            for c in cutlass.range_constexpr(cute.size(ds, mode=[1])):
+                value = Float32(0.0)
+                for r in cutlass.range_constexpr(cute.size(ds, mode=[0])):
+                    value -= ds[r, c]
+                forgetting_dk[c] += value
+            return
 
         apply_score_mod_bwd_inner(
             grad_tensor,
@@ -1202,6 +1258,19 @@ class FlashAttentionBackwardSm90:
             qhead_per_kvhead=self.qhead_per_kvhead,
             transpose_indices=self.SdP_swapAB,
         )
+
+    @cute.jit
+    def store_forgetting_q(self, sdGateQ, dc, head_idx, seqlen, m_block, gate_stage):
+        # The existing PdS barrier makes all warp partials visible. Each Q row
+        # now needs one global atomic, instead of one from every MMA warp.
+        row = cute.arch.thread_idx()[0] - 128
+        qi = m_block * self.tile_m + row
+        if row < self.tile_m and qi < seqlen.seqlen_q:
+            value = Float32(0.0)
+            for warp in cutlass.range_constexpr(self.num_mma_threads // 32):
+                value += sdGateQ[row, warp, gate_stage]
+            ptr = dc.iterator + head_idx * dc.stride[0] + seqlen.offset_q + qi
+            utils.atomic_add_fp32(value, ptr)
 
     @cute.jit
     def mma(
@@ -1224,6 +1293,7 @@ class FlashAttentionBackwardSm90:
         sLSE: cute.Tensor,
         sdPsum: cute.Tensor,
         sdQaccum: cute.Tensor,
+        sdGateQ: Optional[cute.Tensor],
         pipeline_Q: cutlass.pipeline.PipelineAsync,
         pipeline_dO: cutlass.pipeline.PipelineAsync,
         tidx: Int32,
@@ -1382,6 +1452,7 @@ class FlashAttentionBackwardSm90:
             # acc_dV=acc_dV,
             # acc_dK=acc_dK,
             is_dQ_wg=is_dQ_wg,
+            sdGateQ=sdGateQ,
         )
 
         consumer_state_Q = cutlass.pipeline.make_pipeline_state(
@@ -1415,12 +1486,29 @@ class FlashAttentionBackwardSm90:
                 )
 
             mask = AttentionMaskCls(seqlen)
+            forgetting_k = None
+            forgetting_dk = None
+            if const_expr(self.forgetting):
+                cS = cute.make_identity_tensor(
+                    (self.tile_n, self.tile_m) if self.SdP_swapAB else (self.tile_m, self.tile_n)
+                )
+                gate_coords = layout_utils.reshape_acc_to_mn(
+                    thr_mma_SdP.partition_C(cS), transpose=self.SdP_swapAB
+                )
+                forgetting_k = cute.make_rmem_tensor(cute.size(gate_coords, mode=[1]), Float32)
+                forgetting_dk = cute.make_fragment_like(forgetting_k)
+                forgetting_dk.fill(0.0)
+                k_axis = 0 if const_expr(self.SdP_swapAB) else 1
+                for c in cutlass.range_constexpr(cute.size(forgetting_k)):
+                    ki = cutlass.min(n_block * self.tile_n + gate_coords[0, c][k_axis], seqlen.seqlen_k - 1)
+                    forgetting_k[c] = aux_data.tensors[0][head_idx, seqlen.offset_k + ki]
             score_mod_fn = partial(
                 self.apply_score_mod,
                 thr_mma_SdP=thr_mma_SdP,
                 softmax_scale=softmax_scale,
                 aux_data=aux_data,
                 fastdiv_mods=fastdiv_mods,
+                forgetting_k=forgetting_k,
             )
             score_mod_bwd_fn = partial(
                 self.apply_score_mod_bwd,
@@ -1428,6 +1516,8 @@ class FlashAttentionBackwardSm90:
                 softmax_scale=softmax_scale,
                 aux_data=aux_data,
                 fastdiv_mods=fastdiv_mods,
+                forgetting_dk=forgetting_dk,
+                sdGateQ=sdGateQ,
             )
             score_mod_fn_cur = partial(
                 score_mod_fn,
@@ -1442,6 +1532,14 @@ class FlashAttentionBackwardSm90:
                 head_idx=head_idx,
                 n_block=n_block,
                 seqlen_info=seqlen,
+            )
+            forgetting_q_store_fn = None
+            if const_expr(self.forgetting):
+                forgetting_q_store_fn = partial(
+                    self.store_forgetting_q, sdGateQ, aux_data.tensors[1], head_idx, seqlen
+                )
+            mma_one_m_block_cur = partial(
+                mma_one_m_block_all, forgetting_q_store_fn=forgetting_q_store_fn
             )
             m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block)
 
@@ -1478,7 +1576,7 @@ class FlashAttentionBackwardSm90:
                     )
                     dKV_accumulate = False
                     for m_block in cutlass.range(m_block_min, m_block_max, unroll=1):
-                        consumer_state_Q, consumer_state_dO = mma_one_m_block_all(
+                        consumer_state_Q, consumer_state_dO = mma_one_m_block_cur(
                             m_block,
                             consumer_state_Q,
                             consumer_state_dO,
@@ -1496,7 +1594,7 @@ class FlashAttentionBackwardSm90:
                         n_block,
                         consumer_state_Q,
                         consumer_state_dO,
-                        mma_one_m_block_all,
+                        mma_one_m_block_cur,
                         mask,
                         self.mask_mod,
                         is_causal=self.is_causal,
@@ -1558,6 +1656,24 @@ class FlashAttentionBackwardSm90:
                         mdV_semaphore,
                     )
 
+            if const_expr(self.forgetting):
+                lane = cute.arch.lane_idx()
+                dc = aux_data.tensors[1]
+                for c in cutlass.range_constexpr(cute.size(forgetting_dk)):
+                    value = forgetting_dk[c]
+                    if const_expr(self.SdP_swapAB):
+                        for shift in cutlass.range_constexpr(2):
+                            value += cute.arch.shuffle_sync_bfly(value, offset=1 << shift)
+                        leader = lane % 4 == 0
+                    else:
+                        for shift in cutlass.range_constexpr(2, 5):
+                            value += cute.arch.shuffle_sync_bfly(value, offset=1 << shift)
+                        leader = lane < 4
+                    ki = n_block * self.tile_n + gate_coords[0, c][k_axis]
+                    if ki < seqlen.seqlen_k and leader:
+                        ptr = dc.iterator + head_idx * dc.stride[0] + seqlen.offset_k + ki
+                        utils.atomic_add_fp32(value, ptr)
+
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
 
@@ -1607,6 +1723,8 @@ class FlashAttentionBackwardSm90:
         score_mod_fn: Optional[Callable] = None,
         score_mod_bwd_fn: Optional[Callable] = None,
         dKV_accumulate: Boolean = True,
+        sdGateQ: Optional[cute.Tensor] = None,
+        forgetting_q_store_fn: Optional[Callable] = None,
     ):
         consumer_state_dO_cur = (
             consumer_state_Q if const_expr(self.Q_stage == self.dO_stage) else consumer_state_dO
@@ -1616,6 +1734,14 @@ class FlashAttentionBackwardSm90:
         smem_idx_PdS = smem_idx_Q if const_expr(self.PdS_stage > 1) else 0
         # (1) [GEMM 1] S = Q @ K^T
         pipeline_Q.consumer_wait(consumer_state_Q, pipeline_Q.consumer_try_wait(consumer_state_Q))
+        if const_expr(self.forgetting):
+            lane = cute.arch.lane_idx()
+            warp = (cute.arch.thread_idx()[0] - 128) // 32
+            for offset in cutlass.range_constexpr(cute.ceil_div(self.tile_m, 32)):
+                row = lane + offset * 32
+                if row < self.tile_m:
+                    sdGateQ[row, warp, smem_idx_Q] = 0.0
+            cute.arch.sync_warp()
         acc_S = mma_qk_fn(A_idx=smem_idx_Q, wg_wait=-1)
         # If shuffle_LSE, OOB reads are OK since sLSE is already padded
         tLSErLSE = copy_utils.load_s2r(tLSEsLSE[None, smem_idx_Q])
@@ -1629,7 +1755,7 @@ class FlashAttentionBackwardSm90:
             acc_S_pre = cute.make_fragment_like(acc_S)
             cute.autovec_copy(acc_S, acc_S_pre)
 
-        if const_expr(self.score_mod is not None):
+        if const_expr(self.score_mod is not None or self.forgetting):
             score_mod_fn(acc_S, m_block=m_block)
 
         # (3) [Pointwise 1] P = exp(S - LSE)
@@ -1662,8 +1788,11 @@ class FlashAttentionBackwardSm90:
             for c in cutlass.range(cute.size(acc_dP_mn, mode=[1]), unroll_full=True):
                 acc_dP_mn[r, c] = acc_S_mn[r, c] * (acc_dP_mn[r, c] - dpsum_val)
 
-        if const_expr(self.score_mod_bwd is not None):
-            score_mod_bwd_fn(acc_dP, acc_S_pre, m_block=m_block)
+        if const_expr(self.score_mod_bwd is not None or self.forgetting):
+            score_mod_bwd_fn(
+                acc_dP, acc_S if const_expr(self.forgetting) else acc_S_pre,
+                m_block=m_block, gate_stage=smem_idx_Q,
+            )
 
         # Convert dS from f32 -> f16
         tdKrdS = utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_dP), self.dtype)
@@ -1692,6 +1821,9 @@ class FlashAttentionBackwardSm90:
         # smem fence to make sure sdS is written before it's read by WGMMA
         cute.arch.fence_view_async_shared()
         PdS_barrier.arrive_and_wait()
+
+        if const_expr(self.forgetting):
+            forgetting_q_store_fn(m_block=m_block, gate_stage=smem_idx_Q)
 
         if const_expr(is_dQ_wg):
             # (6) [GEMM 4] dQ = dS @ K
