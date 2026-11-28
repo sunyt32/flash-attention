@@ -10,8 +10,8 @@ from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 @triton.jit
 def _scan_chunks(
     G, CU, PREFIX, PARTIAL,
-    T: tl.constexpr, H: tl.constexpr, C: tl.constexpr,
-    STRIDE_T: tl.constexpr, STRIDE_H: tl.constexpr,
+    T, H: tl.constexpr, C,
+    STRIDE_T, STRIDE_H,
     REVERSE: tl.constexpr, BT: tl.constexpr, BH: tl.constexpr,
 ):
     chunk, seq, head_block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -36,7 +36,7 @@ def _scan_chunks(
 @triton.jit
 def _add_scan_offsets(
     CU, PREFIX, PARTIAL,
-    T: tl.constexpr, H: tl.constexpr, C: tl.constexpr,
+    T, H: tl.constexpr, C,
     REVERSE: tl.constexpr, BT: tl.constexpr, BH: tl.constexpr, BC: tl.constexpr,
 ):
     chunk, seq, head_block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
